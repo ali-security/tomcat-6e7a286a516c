@@ -50,13 +50,29 @@ import org.apache.catalina.valves.ValveBase;
 import org.apache.juli.logging.LogFactory;
 import org.apache.tomcat.util.buf.CharChunk;
 import org.apache.tomcat.util.buf.MessageBytes;
+import org.apache.tomcat.util.buf.UDecoder;
 import org.apache.tomcat.util.buf.UriUtil;
 import org.apache.tomcat.util.http.RequestUtil;
 
 public class RewriteValve extends ValveBase {
 
     static URLEncoder ENCODER = new URLEncoder();
+    private static final URLEncoder REWRITE_ENCODER = new URLEncoder();
     static {
+        addHttpdSafeCharacters(ENCODER);
+
+        /*
+         * See the detailed explanation of encoding/decoding during URL re-writing in the invoke() method.
+         *
+         * This encoder performs the second stage of encoding, after re-writing has completed. This rewrite specific
+         * encoder treats '%' as a safe character so that URLs and query strings already processed by encodeForRewrite()
+         * do not end up with double encoding of '%' characters.
+         */
+        addHttpdSafeCharacters(REWRITE_ENCODER);
+        REWRITE_ENCODER.addSafeCharacter('%');
+    }
+
+    private static void addHttpdSafeCharacters(URLEncoder encoder) {
         /*
          * Replicates httpd's encoding
          * Primarily aimed at encoding URI paths, so from the spec:
@@ -70,27 +86,27 @@ public class RewriteValve extends ValveBase {
          */
         // ALPHA and DIGIT are always treated as safe characters
         // Add the remaining unreserved characters
-        ENCODER.addSafeCharacter('-');
-        ENCODER.addSafeCharacter('.');
-        ENCODER.addSafeCharacter('_');
-        ENCODER.addSafeCharacter('~');
+        encoder.addSafeCharacter('-');
+        encoder.addSafeCharacter('.');
+        encoder.addSafeCharacter('_');
+        encoder.addSafeCharacter('~');
         // Add the sub-delims
-        ENCODER.addSafeCharacter('!');
-        ENCODER.addSafeCharacter('$');
-        ENCODER.addSafeCharacter('&');
-        ENCODER.addSafeCharacter('\'');
-        ENCODER.addSafeCharacter('(');
-        ENCODER.addSafeCharacter(')');
-        ENCODER.addSafeCharacter('*');
-        ENCODER.addSafeCharacter('+');
-        ENCODER.addSafeCharacter(',');
-        ENCODER.addSafeCharacter(';');
-        ENCODER.addSafeCharacter('=');
+        encoder.addSafeCharacter('!');
+        encoder.addSafeCharacter('$');
+        encoder.addSafeCharacter('&');
+        encoder.addSafeCharacter('\'');
+        encoder.addSafeCharacter('(');
+        encoder.addSafeCharacter(')');
+        encoder.addSafeCharacter('*');
+        encoder.addSafeCharacter('+');
+        encoder.addSafeCharacter(',');
+        encoder.addSafeCharacter(';');
+        encoder.addSafeCharacter('=');
         // Add the remaining literals
-        ENCODER.addSafeCharacter(':');
-        ENCODER.addSafeCharacter('@');
+        encoder.addSafeCharacter(':');
+        encoder.addSafeCharacter('@');
         // Add '/' so it isn't encoded when we encode a path
-        ENCODER.addSafeCharacter('/');
+        encoder.addSafeCharacter('/');
     }
 
 
@@ -333,23 +349,52 @@ public class RewriteValve extends ValveBase {
 
             invoked.set(Boolean.TRUE);
 
-            // As long as MB isn't a char sequence or affiliated, this has to be
-            // converted to a string
+            // As long as MB isn't a char sequence or affiliated, this has to be converted to a string
             String uriEncoding = request.getConnector().getURIEncoding();
             String queryStringOriginalEncoded = request.getQueryString();
             MessageBytes urlMB =
                     context ? request.getRequestPathMB() : request.getDecodedRequestURIMB();
             urlMB.toChars();
             CharSequence urlDecoded = urlMB.getCharChunk();
+
+            /*
+             * The URL presented to the rewrite valve is the URL that is used for request mapping. That URL has been
+             * processed to: remove path parameters; remove the query string; decode; and normalize the URL. It may
+             * contain literal '%', '?' and/or ';' characters at this point.
+             *
+             * The re-write rules need to be able to process URLs with literal '?' characters and add query strings
+             * without the two becoming confused. The re-write rules also need to be able to insert literal '%'
+             * characters without them being confused with %nn encoding.
+             *
+             * The re-write rules cannot insert path parameters.
+             *
+             * To meet these requirement, the URL is processed as follows.
+             *
+             * Step 1. The URL is partially re-encoded by encodeForRewrite(). This method encodes any literal '%', ';'
+             * and/or '?' characters in the URL using the standard %nn form.
+             *
+             * Step 2. The re-write processing runs with the provided re-write rules against the partially encoded URL.
+             * If a re-write rule needs to insert a literal '%', ';' or '?', it must do so in %nn encoded form.
+             *
+             * Step 3. The URL (and query string if present) is re-encoded using the re-write specific encoder
+             * (REWRITE_ENCODER) that behaves the same way as the standard encoder apart from '%' being treated as a
+             * safe character. This prevents double encoding of any '%' characters present in the URL from steps 1 or
+             * 2.
+             */
+
+            // Step 1. Encode URL for processing by the re-write rules.
+            CharSequence urlRewriteEncoded = encodeForRewrite(urlDecoded);
             CharSequence host = request.getServerName();
             boolean rewritten = false;
             boolean done = false;
             boolean qsa = false;
+
+            // Step 2. Process the URL using the re-write rules.
             for (int i = 0; i < rules.length; i++) {
                 RewriteRule rule = rules[i];
-                CharSequence test = (rule.isHost()) ? host : urlDecoded;
+                CharSequence test = (rule.isHost()) ? host : urlRewriteEncoded;
                 CharSequence newtest = rule.evaluate(test, resolver);
-                if (newtest != null && !test.equals(newtest.toString())) {
+                if (newtest != null && !test.toString().equals(newtest.toString())) {
                     if (containerLog.isDebugEnabled()) {
                         containerLog.debug("Rewrote " + test + " as " + newtest
                                 + " with rule pattern " + rule.getPatternString());
@@ -357,7 +402,7 @@ public class RewriteValve extends ValveBase {
                     if (rule.isHost()) {
                         host = newtest;
                     } else {
-                        urlDecoded = newtest;
+                        urlRewriteEncoded = newtest;
                     }
                     rewritten = true;
                 }
@@ -388,21 +433,23 @@ public class RewriteValve extends ValveBase {
                 if (rule.isRedirect() && newtest != null) {
                     // Append the query string to the url if there is one and it
                     // hasn't been rewritten
-                    String urlStringDecoded = urlDecoded.toString();
-                    int index = urlStringDecoded.indexOf("?");
-                    String rewrittenQueryStringDecoded;
+                    String urlStringRewriteEncoded = urlRewriteEncoded.toString();
+                    int index = urlStringRewriteEncoded.indexOf('?');
+                    String rewrittenQueryStringRewriteEncoded;
                     if (index == -1) {
-                        rewrittenQueryStringDecoded = null;
+                        rewrittenQueryStringRewriteEncoded = null;
                     } else {
-                        rewrittenQueryStringDecoded = urlStringDecoded.substring(index + 1);
-                        urlStringDecoded = urlStringDecoded.substring(0, index);
+                        rewrittenQueryStringRewriteEncoded = urlStringRewriteEncoded.substring(index + 1);
+                        urlStringRewriteEncoded = urlStringRewriteEncoded.substring(0, index);
                     }
 
+                    // Step 3. Complete the 2nd stage to encoding.
                     StringBuffer urlStringEncoded =
-                            new StringBuffer(ENCODER.encode(urlStringDecoded, uriEncoding));
+                            new StringBuffer(REWRITE_ENCODER.encode(urlStringRewriteEncoded, uriEncoding));
+
                     if (queryStringOriginalEncoded != null &&
                             queryStringOriginalEncoded.length() > 0) {
-                        if (rewrittenQueryStringDecoded == null) {
+                        if (rewrittenQueryStringRewriteEncoded == null) {
                             urlStringEncoded.append('?');
                             urlStringEncoded.append(queryStringOriginalEncoded);
                         } else {
@@ -410,7 +457,7 @@ public class RewriteValve extends ValveBase {
                                 // if qsa is specified append the query
                                 urlStringEncoded.append('?');
                                 urlStringEncoded.append(
-                                        ENCODER.encode(rewrittenQueryStringDecoded, uriEncoding));
+                                        REWRITE_ENCODER.encode(rewrittenQueryStringRewriteEncoded, uriEncoding));
                                 urlStringEncoded.append('&');
                                 urlStringEncoded.append(queryStringOriginalEncoded);
                             } else if (index == urlStringEncoded.length() - 1) {
@@ -420,13 +467,13 @@ public class RewriteValve extends ValveBase {
                             } else {
                                 urlStringEncoded.append('?');
                                 urlStringEncoded.append(
-                                        ENCODER.encode(rewrittenQueryStringDecoded, uriEncoding));
+                                        REWRITE_ENCODER.encode(rewrittenQueryStringRewriteEncoded, uriEncoding));
                             }
                         }
-                    } else if (rewrittenQueryStringDecoded != null) {
+                    } else if (rewrittenQueryStringRewriteEncoded != null) {
                         urlStringEncoded.append('?');
                         urlStringEncoded.append(
-                                ENCODER.encode(rewrittenQueryStringDecoded, uriEncoding));
+                                REWRITE_ENCODER.encode(rewrittenQueryStringRewriteEncoded, uriEncoding));
                     }
 
                     // Insert the context if
@@ -504,13 +551,16 @@ public class RewriteValve extends ValveBase {
             if (rewritten) {
                 if (!done) {
                     // See if we need to replace the query string
-                    String urlStringDecoded = urlDecoded.toString();
-                    String queryStringDecoded = null;
-                    int queryIndex = urlStringDecoded.indexOf('?');
+                    String urlStringRewriteEncoded = urlRewriteEncoded.toString();
+                    String queryStringRewriteEncoded = null;
+                    int queryIndex = urlStringRewriteEncoded.indexOf('?');
                     if (queryIndex != -1) {
-                        queryStringDecoded = urlStringDecoded.substring(queryIndex+1);
-                        urlStringDecoded = urlStringDecoded.substring(0, queryIndex);
+                        queryStringRewriteEncoded = urlStringRewriteEncoded.substring(queryIndex + 1);
+                        urlStringRewriteEncoded = urlStringRewriteEncoded.substring(0, queryIndex);
                     }
+                    // Parse path parameters from rewrite production and populate request path parameters
+                    urlStringRewriteEncoded =
+                            org.apache.catalina.util.RequestUtil.stripPathParams(urlStringRewriteEncoded, request);
                     // Save the current context path before re-writing starts
                     String contextPath = null;
                     if (context) {
@@ -524,13 +574,20 @@ public class RewriteValve extends ValveBase {
                         // This is neither decoded nor normalized
                         chunk.append(contextPath);
                     }
-                    chunk.append(ENCODER.encode(urlStringDecoded, uriEncoding));
+
+                    // Step 3. Complete the 2nd stage to encoding.
+                    chunk.append(REWRITE_ENCODER.encode(urlStringRewriteEncoded, uriEncoding));
                     request.getCoyoteRequest().requestURI().toChars();
                     // Decoded and normalized URI
-                    // Rewriting may have denormalized the URL. The rewritten URL
-                    // is already decoded so normalization is the final step and
-                    // the result must not be decoded again.
+                    // Rewriting may have denormalized the URL and added encoded characters
+                    // Decode then normalize
+                    String urlStringDecoded = UDecoder.URLDecode(urlStringRewriteEncoded, uriEncoding);
                     urlStringDecoded = RequestUtil.normalize(urlStringDecoded);
+                    if (urlStringDecoded == null) {
+                        // Assume bad input caused the re-write to try and escape root
+                        response.sendError(HttpServletResponse.SC_BAD_REQUEST);
+                        return;
+                    }
                     request.getCoyoteRequest().decodedURI().setString(null);
                     chunk = request.getCoyoteRequest().decodedURI().getCharChunk();
                     chunk.recycle();
@@ -542,13 +599,13 @@ public class RewriteValve extends ValveBase {
                     request.getCoyoteRequest().decodedURI().toChars();
                     // Set the new Query String
                     // If there is no new query string, the original is retained.
-                    if (queryStringDecoded != null) {
+                    if (queryStringRewriteEncoded != null) {
                         // New query string. Therefore the original is dropped
                         // unless QSA is defined.
                         request.getCoyoteRequest().queryString().setString(null);
                         chunk = request.getCoyoteRequest().queryString().getCharChunk();
                         chunk.recycle();
-                        chunk.append(ENCODER.encode(queryStringDecoded, uriEncoding));
+                        chunk.append(REWRITE_ENCODER.encode(queryStringRewriteEncoded, uriEncoding));
                         if (qsa && queryStringOriginalEncoded != null &&
                                 queryStringOriginalEncoded.length() > 0) {
                             chunk.append('&');
@@ -850,6 +907,33 @@ public class RewriteValve extends ValveBase {
             rule.setTypeValue(flag);
         } else {
             throw new IllegalArgumentException("Invalid flag in: " + line + " flag: " + flag);
+        }
+    }
+
+
+    private CharSequence encodeForRewrite(CharSequence input) {
+        StringBuilder result = null;
+        int pos = 0;
+        int mark = 0;
+        while (pos < input.length()) {
+            char c = input.charAt(pos);
+            if (c == '%' || c == ';' || c == '?') {
+                if (result == null) {
+                    result = new StringBuilder((int) (input.length() * 1.1));
+                }
+                result.append(input.subSequence(mark, pos));
+                result.append('%');
+                result.append(Character.forDigit((c >> 4) & 0xF, 16));
+                result.append(Character.forDigit(c & 0xF, 16));
+                mark = pos + 1;
+            }
+            pos++;
+        }
+        if (result != null) {
+            result.append(input.subSequence(mark, input.length()));
+            return result;
+        } else {
+            return input;
         }
     }
 }

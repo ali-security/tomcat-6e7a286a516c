@@ -23,6 +23,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import javax.servlet.http.HttpServletResponse;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -32,6 +34,7 @@ import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
 import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.buf.UDecoder;
 
 /*
  * Implementation note:
@@ -51,7 +54,7 @@ public class TestRewriteValve extends TomcatBaseTest {
 
     @Test
     public void testBackslashPercentSign() throws Exception {
-        doTestRewrite("RewriteRule ^(.*) /a/\\%5A", "/", "/a/%255A");
+        doTestRewrite("RewriteRule ^(.*) /a/\\%5A", "/", "/a/%5A");
     }
 
     @Test
@@ -190,17 +193,14 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testQueryStringEncoded02() throws Exception {
         /*
          * The %nn sequences taken from the query string are inserted into the
-         * (already decoded) rewritten URL as literal characters. The '%'
-         * characters are therefore escaped when the encoded (i.e. un-decoded)
-         * requestURI is re-created, so the expected request URI is
-         * "/z/%252e%252e%252fc%252faAbB". The important point is that the
-         * decoded URI retains the literal "%2e%2e%2f" text, i.e. no path
-         * traversal takes place and the request is mapped to /z/* rather than
-         * to /c/*. Compare with testUtf8FlagsB which expects
-         * "/c/%C2%A1%25C2%25A1" for the same reason.
+         * rewritten URL in %nn encoded form. They are not encoded a second time
+         * when the encoded (i.e. un-decoded) requestURI is re-created, so the
+         * expected request URI is "/z/%2e%2e%2fc%2faAbB". The rewritten URL is
+         * then decoded *before* it is normalized so the decoded URI used for
+         * mapping is "/c/aAbB".
          */
         doTestRewrite("RewriteCond %{QUERY_STRING} a=(.*)\nRewriteRule ^/b.*$ /z/%1",
-                "/b?a=%2e%2e%2fc%2faAbB", "/z/%252e%252e%252fc%252faAbB", "a=%2e%2e%2fc%2faAbB");
+                "/b?a=%2e%2e%2fc%2faAbB", "/z/%2e%2e%2fc%2faAbB", "a=%2e%2e%2fc%2faAbB");
     }
 
     /*
@@ -213,11 +213,11 @@ public class TestRewriteValve extends TomcatBaseTest {
      * from there, to the DefaultServlet, bypassing the /WEB-INF/ and /META-INF/
      * protection.
      *
-     * Here the URL used for rewriting has already been decoded by the connector
-     * and is normalized after rewriting, and the in-memory branch of
-     * CoyoteAdapter.postParseRequest() does not decode it again. The tests
-     * below confirm no traversal is possible and act as a regression guard
-     * against a decode step being (re-)introduced after normalization.
+     * Here the rewritten URL is decoded (exactly once) and then normalized, and
+     * the in-memory branch of CoyoteAdapter.postParseRequest() does not decode
+     * it again. The tests below confirm no traversal is possible and act as a
+     * regression guard against normalization being moved before the decode
+     * step or a second decode step being introduced.
      */
     @Test
     public void testQueryStringTraversalWebInf() throws Exception {
@@ -245,13 +245,32 @@ public class TestRewriteValve extends TomcatBaseTest {
 
     @Test
     public void testQueryStringTraversalStaticFile() throws Exception {
-        // The %nn sequences must not be decoded, so no resource is reachable
-        doTestTraversalBlocked("/b?a=%2e%2e%2findex.html", "Index page");
+        /*
+         * The %nn sequences inserted by the rewrite are treated as %nn encoded
+         * so "%2e%2e%2f" is decoded to "../" which is then resolved by the
+         * normalization that follows the decoding. "/z/../index.html"
+         * therefore becomes "/index.html" which is a valid, publicly
+         * accessible resource *inside* the web application. Compare with
+         * testQueryStringTraversalNotEncodedIsNormalized.
+         */
+        ByteChunk res = new ByteChunk();
+        int rc = doTestTraversal("/b?a=%2e%2e%2findex.html", res);
+        Assert.assertEquals(HttpURLConnection.HTTP_OK, rc);
+        Assert.assertTrue(res.toString().contains("Index page"));
     }
 
     @Test
     public void testQueryStringTraversalStaticFileAboveRoot() throws Exception {
-        doTestTraversalBlocked("/b?a=%2e%2e%2f%2e%2e%2findex.html", "Index page");
+        // Decoding then normalizing "/z/../../index.html" would escape the
+        // root so the request is rejected
+        ByteChunk res = new ByteChunk();
+        int rc = doTestTraversal("/b?a=%2e%2e%2f%2e%2e%2findex.html", res);
+        String body = res.toString();
+        if (body == null) {
+            body = "";
+        }
+        Assert.assertFalse(body, body.contains("Index page"));
+        Assert.assertEquals(HttpURLConnection.HTTP_BAD_REQUEST, rc);
     }
 
     @Test
@@ -369,7 +388,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testNonAsciiQueryStringWithB() throws Exception {
         doTestRewrite("RewriteRule ^/b/(.*)/id=(.*) /c?filename=$1&id=$2 [B]",
                 "/b/file01/id=%E5%9C%A8%E7%BA%BF%E6%B5%8B%E8%AF%95", "/c",
-                "filename=file01&id=%25E5%259C%25A8%25E7%25BA%25BF%25E6%25B5%258B%25E8%25AF%2595");
+                "filename=file01&id=%E5%9C%A8%E7%BA%BF%E6%B5%8B%E8%AF%95");
     }
 
 
@@ -378,8 +397,8 @@ public class TestRewriteValve extends TomcatBaseTest {
         // Note the double encoding of the result (httpd produces the same result)
         doTestRewrite("RewriteRule ^/b/(.*)/(.*)/id=(.*) /c/$1?filename=$2&id=$3 [B,R]",
                 "/b/%E5%9C%A8%E7%BA%BF/file01/id=%E6%B5%8B%E8%AF%95",
-                "/c/%25E5%259C%25A8%25E7%25BA%25BF",
-                "filename=file01&id=%25E6%25B5%258B%25E8%25AF%2595");
+                "/c/%E5%9C%A8%E7%BA%BF",
+                "filename=file01&id=%E6%B5%8B%E8%AF%95");
     }
 
 
@@ -395,7 +414,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithBothQsFlagsB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [B]",
-                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%25C2%25A1", "id=%25C2%25A1");
+                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -411,7 +430,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithBothQsFlagsRB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [R,B]",
-                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%25C2%25A1", "id=%25C2%25A1");
+                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -439,8 +458,8 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithBothQsFlagsBQSA() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [B,QSA]",
-                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%25C2%25A1",
-                "id=%25C2%25A1&di=%C2%AE");
+                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%C2%A1",
+                "id=%C2%A1&di=%C2%AE");
     }
 
 
@@ -457,8 +476,8 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithBothQsFlagsRBQSA() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [R,B,QSA]",
-                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%25C2%25A1",
-                "id=%25C2%25A1&di=%C2%AE");
+                "/b/%C2%A1/id=%C2%A1?di=%C2%AE", "/c/%C2%A1%C2%A1",
+                "id=%C2%A1&di=%C2%AE");
     }
 
 
@@ -494,7 +513,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithOriginalQsFlagsB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [B]",
-                "/b/%C2%A1?id=%C2%A1", "/c/%C2%A1%25C2%25A1", "id=%C2%A1");
+                "/b/%C2%A1?id=%C2%A1", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -510,7 +529,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithOriginalQsFlagsRB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [R,B]",
-                "/b/%C2%A1?id=%C2%A1", "/c/%C2%A1%25C2%25A1", "id=%C2%A1");
+                "/b/%C2%A1?id=%C2%A1", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -546,7 +565,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithRewriteQsFlagsB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [B]",
-                "/b/%C2%A1/id=%C2%A1", "/c/%C2%A1%25C2%25A1", "id=%25C2%25A1");
+                "/b/%C2%A1/id=%C2%A1", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -571,7 +590,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     public void testUtf8WithRewriteQsFlagsRB() throws Exception {
         // Note %C2%A1 == \u00A1
         doTestRewrite("RewriteRule ^/b/(.*)/(.*) /c/\u00A1$1?$2 [R,B]",
-                "/b/%C2%A1/id=%C2%A1", "/c/%C2%A1%25C2%25A1", "id=%25C2%25A1");
+                "/b/%C2%A1/id=%C2%A1", "/c/%C2%A1%C2%A1", "id=%C2%A1");
     }
 
 
@@ -614,7 +633,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     @Test
     public void testUtf8FlagsB() throws Exception {
         // Note %C2%A1 == \u00A1
-        doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [B]", "/b/%C2%A1", "/c/%C2%A1%25C2%25A1");
+        doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [B]", "/b/%C2%A1", "/c/%C2%A1%C2%A1");
     }
 
 
@@ -628,7 +647,7 @@ public class TestRewriteValve extends TomcatBaseTest {
     @Test
     public void testUtf8FlagsRB() throws Exception {
         // Note %C2%A1 == \u00A1
-        doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [R,B]", "/b/%C2%A1", "/c/%C2%A1%25C2%25A1");
+        doTestRewrite("RewriteRule ^/b/(.*) /c/\u00A1$1 [R,B]", "/b/%C2%A1", "/c/%C2%A1%C2%A1");
     }
 
 
@@ -775,6 +794,7 @@ public class TestRewriteValve extends TomcatBaseTest {
         rewriteValve.setConfiguration(config);
 
         Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/a/Z", "snoop");
         ctx.addServletMappingDecoded("/a/%5A", "snoop");
         ctx.addServletMappingDecoded("/c/*", "snoop");
         ctx.addServletMappingDecoded("/z/*", "snoop");
@@ -848,5 +868,167 @@ public class TestRewriteValve extends TomcatBaseTest {
             Assert.assertEquals(expectedURI, redirectURI);
             Assert.assertEquals(expectedStatusCode, rc);
         }
+    }
+
+
+    @Test
+    public void testEncodedUriSimple() throws Exception {
+        doTestRewriteWithEncoding("aaa");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedQuestionMark01() throws Exception {
+        doTestRewriteWithEncoding("a%3fa");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedQuestionMark02() throws Exception {
+        doTestRewriteWithEncoding("%3faa");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedQuestionMark03() throws Exception {
+        doTestRewriteWithEncoding("aa%3f");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedQuestionMarkAndQueryString() throws Exception {
+        doTestRewriteWithEncoding("a%3fa?b=c", "a%3fa", "b=c");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedSemicolon01() throws Exception {
+        doTestRewriteWithEncoding("a%3ba");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedSemicolon02() throws Exception {
+        doTestRewriteWithEncoding("%3baa");
+    }
+
+
+    @Test
+    public void testEncodedUriEncodedSemicolon03() throws Exception {
+        doTestRewriteWithEncoding("aa%3b");
+    }
+
+
+    @Test
+    public void testEncodedUriPlus() throws Exception {
+        // '+' is not a space in a URI path and must not be decoded as one
+        doTestRewriteWithEncoding("a+b");
+    }
+
+
+    @Test
+    public void testRewriteProductionPathParameterStripped() throws Exception {
+        doTestRewrite("RewriteRule ^/b/(.*) /c/$1;a=1", "/b/d", "/c/d");
+    }
+
+
+    @Test
+    public void testEncodedQuestionMarkCannotBypassForbiddenRule() throws Exception {
+        doTestRewriteForbiddenBypass("/secret%3f");
+    }
+
+
+    @Test
+    public void testEncodedSemicolonCannotBypassForbiddenRule() throws Exception {
+        doTestRewriteForbiddenBypass("/secret%3bx");
+    }
+
+
+    @Test
+    public void testDoubleEncodedCannotBypassForbiddenRule() throws Exception {
+        // %2573 == %73 == 's'. The URL must only be decoded once.
+        doTestRewriteForbiddenBypass("/%2573ecret");
+    }
+
+
+    private void doTestRewriteForbiddenBypass(String bypassPath) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RewriteValve rewriteValve = new RewriteValve();
+        tomcat.getHost().getPipeline().addValve(rewriteValve);
+
+        // The first rule blocks direct access, the second rule maps everything
+        // else to the application
+        rewriteValve.setConfiguration("RewriteRule ^/secret$ - [F]\nRewriteRule ^/(.*)$ /app/$1");
+
+        Tomcat.addServlet(ctx, "secret", new TesterServlet());
+        ctx.addServletMappingDecoded("/app/secret", "secret");
+        Tomcat.addServlet(ctx, "public", new TesterServlet());
+        ctx.addServletMappingDecoded("/app/public", "public");
+
+        tomcat.start();
+
+        // Control. The second rule maps to the application.
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/public", res, null);
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        Assert.assertEquals("OK", res.toString());
+
+        // Control. The first rule blocks direct access.
+        res.recycle();
+        rc = getUrl("http://localhost:" + getPort() + "/secret", res, null);
+        Assert.assertFalse("Rewrite rule bypassed for [/secret]", "OK".equals(res.toString()));
+        Assert.assertFalse("Rewrite rule bypassed for [/secret]", rc == HttpServletResponse.SC_OK);
+
+        // Encoded '?' / ';' / '%' in the original URI must not be turned into a
+        // query string / path parameter / decoded character by the rewrite and
+        // thereby reach the resource protected by the first rule
+        res.recycle();
+        rc = getUrl("http://localhost:" + getPort() + bypassPath, res, null);
+        res.setCharset(StandardCharsets.UTF_8);
+        String body = res.toString();
+        if (body == null) {
+            body = "";
+        }
+        Assert.assertFalse("Rewrite rule bypassed for [" + bypassPath + "]", "OK".equals(body));
+        Assert.assertEquals(HttpServletResponse.SC_NOT_FOUND, rc);
+    }
+
+
+    private void doTestRewriteWithEncoding(String segment) throws Exception {
+        doTestRewriteWithEncoding(segment, segment, null);
+    }
+
+    private void doTestRewriteWithEncoding(String segment, String expectedSegment, String expectedQueryString)
+            throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        RewriteValve rewriteValve = new RewriteValve();
+        tomcat.getHost().getPipeline().addValve(rewriteValve);
+
+        rewriteValve.setConfiguration("RewriteRule ^/source/(.*)$ /target/$1");
+
+        Tomcat.addServlet(ctx, "snoop", new SnoopServlet());
+        ctx.addServletMappingDecoded("/target/*", "snoop");
+
+        tomcat.start();
+
+        ByteChunk res = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/source/" + segment, res, null);
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        res.setCharset(StandardCharsets.UTF_8);
+        String body = res.toString();
+        Assert.assertTrue(body, body.contains("REQUEST-URI: /target/" + expectedSegment));
+        Assert.assertTrue(body, body.contains("REQUEST-PATH-INFO: /" +
+                UDecoder.URLDecode(expectedSegment, "UTF-8")));
+        Assert.assertTrue(body, body.contains("REQUEST-QUERY-STRING: " + expectedQueryString));
     }
 }
