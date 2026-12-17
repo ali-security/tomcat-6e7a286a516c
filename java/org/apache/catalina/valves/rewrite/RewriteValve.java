@@ -336,7 +336,7 @@ public class RewriteValve extends ValveBase {
             // As long as MB isn't a char sequence or affiliated, this has to be
             // converted to a string
             String uriEncoding = request.getConnector().getURIEncoding();
-            String originalQueryStringEncoded = request.getQueryString();
+            String queryStringOriginalEncoded = request.getQueryString();
             MessageBytes urlMB =
                     context ? request.getRequestPathMB() : request.getDecodedRequestURIMB();
             urlMB.toChars();
@@ -400,11 +400,11 @@ public class RewriteValve extends ValveBase {
 
                     StringBuffer urlStringEncoded =
                             new StringBuffer(ENCODER.encode(urlStringDecoded, uriEncoding));
-                    if (originalQueryStringEncoded != null &&
-                            originalQueryStringEncoded.length() > 0) {
+                    if (queryStringOriginalEncoded != null &&
+                            queryStringOriginalEncoded.length() > 0) {
                         if (rewrittenQueryStringDecoded == null) {
                             urlStringEncoded.append('?');
-                            urlStringEncoded.append(originalQueryStringEncoded);
+                            urlStringEncoded.append(queryStringOriginalEncoded);
                         } else {
                             if (qsa) {
                                 // if qsa is specified append the query
@@ -412,7 +412,7 @@ public class RewriteValve extends ValveBase {
                                 urlStringEncoded.append(
                                         ENCODER.encode(rewrittenQueryStringDecoded, uriEncoding));
                                 urlStringEncoded.append('&');
-                                urlStringEncoded.append(originalQueryStringEncoded);
+                                urlStringEncoded.append(queryStringOriginalEncoded);
                             } else if (index == urlStringEncoded.length() - 1) {
                                 // if the ? is the last character delete it, its only purpose was to
                                 // prevent the rewrite module from appending the query string
@@ -527,7 +527,9 @@ public class RewriteValve extends ValveBase {
                     chunk.append(ENCODER.encode(urlStringDecoded, uriEncoding));
                     request.getCoyoteRequest().requestURI().toChars();
                     // Decoded and normalized URI
-                    // Rewriting may have denormalized the URL
+                    // Rewriting may have denormalized the URL. The rewritten URL
+                    // is already decoded so normalization is the final step and
+                    // the result must not be decoded again.
                     urlStringDecoded = RequestUtil.normalize(urlStringDecoded);
                     request.getCoyoteRequest().decodedURI().setString(null);
                     chunk = request.getCoyoteRequest().decodedURI().getCharChunk();
@@ -538,16 +540,19 @@ public class RewriteValve extends ValveBase {
                     }
                     chunk.append(urlStringDecoded);
                     request.getCoyoteRequest().decodedURI().toChars();
-                    // Set the new Query if there is one
+                    // Set the new Query String
+                    // If there is no new query string, the original is retained.
                     if (queryStringDecoded != null) {
+                        // New query string. Therefore the original is dropped
+                        // unless QSA is defined.
                         request.getCoyoteRequest().queryString().setString(null);
                         chunk = request.getCoyoteRequest().queryString().getCharChunk();
                         chunk.recycle();
                         chunk.append(ENCODER.encode(queryStringDecoded, uriEncoding));
-                        if (qsa && originalQueryStringEncoded != null &&
-                                originalQueryStringEncoded.length() > 0) {
+                        if (qsa && queryStringOriginalEncoded != null &&
+                                queryStringOriginalEncoded.length() > 0) {
                             chunk.append('&');
-                            chunk.append(originalQueryStringEncoded);
+                            chunk.append(queryStringOriginalEncoded);
                         }
                         if (!chunk.isNull()) {
                             request.getCoyoteRequest().queryString().toChars();
