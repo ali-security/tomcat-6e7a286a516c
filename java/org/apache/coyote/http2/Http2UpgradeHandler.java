@@ -1468,7 +1468,7 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
 
 
     @Override
-    public void headersEnd(int streamId) throws ConnectionException {
+    public void headersEnd(int streamId) throws Http2Exception {
         setMaxProcessedStream(streamId);
         Stream stream = getStream(streamId, connectionState.get().isNewStreamAllowed());
         if (stream != null && stream.isActive()) {
@@ -1575,6 +1575,15 @@ public class Http2UpgradeHandler extends AbstractStream implements InternalHttpU
         // NO-OP.
     }
 
+
+    String getSniHostName() {
+        return socketWrapper.getSniHostName();
+    }
+
+
+    boolean checkSni(String protocolHostName) {
+        return socketWrapper.getEndpoint().checkSni(getSniHostName(), protocolHostName);
+    }
 
     private class PingManager {
 
